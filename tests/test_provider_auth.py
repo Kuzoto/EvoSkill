@@ -80,15 +80,69 @@ def test_ensure_openrouter_api_key_raises_clear_error_when_missing(
         ensure_openrouter_api_key("openrouter")
 
 
-def test_claude_harness_requires_anthropic_api_key(
+def test_claude_harness_requires_credentials(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """With neither an API key nor a signed-in CLI, the claude harness refuses.
+
+    This used to assert "anthropic API key not configured" after deleting only
+    the env var. Two things were wrong with that. The contract changed: the
+    claude harness runs through claude_agent_sdk, which spawns the Claude Code
+    CLI instead of calling the API, so a signed-in CLI is now sufficient and
+    ANTHROPIC_API_KEY is optional. And the test read the developer's own
+    machine -- it passed only where Claude Code was not installed, because
+    ~/.claude/.credentials.json made the harness authorised. Both credential
+    sources are stubbed here so the outcome does not depend on the host.
+    """
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    # The module object, not the dotted string: src/__init__.py resolves
+    # submodules through a lazy __getattr__ with an allowlist, so monkeypatch's
+    # string form cannot walk src -> harness.
+    from src.harness import provider_auth
+
+    monkeypatch.setattr(provider_auth, "claude_code_credentials_present", lambda: False)
 
     from src.harness.claude.executor import execute_query
 
-    with pytest.raises(RuntimeError, match="anthropic API key not configured"):
+    with pytest.raises(RuntimeError, match="needs either ANTHROPIC_API_KEY"):
         asyncio.run(execute_query({}, "hello"))
+
+
+def test_claude_harness_accepts_signed_in_cli_without_api_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A signed-in CLI authorises the claude harness on its own.
+
+    Checked against ensure_claude_agent_auth rather than execute_query: on the
+    success path execute_query goes on to spawn the real CLI, which a unit test
+    must not do.
+    """
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    # The module object, not the dotted string: src/__init__.py resolves
+    # submodules through a lazy __getattr__ with an allowlist, so monkeypatch's
+    # string form cannot walk src -> harness and fails with
+    # "module 'src' has no attribute 'harness'" depending on import order.
+    from src.harness import provider_auth
+
+    monkeypatch.setattr(provider_auth, "claude_code_credentials_present", lambda: True)
+
+    from src.harness.provider_auth import ensure_claude_agent_auth
+
+    assert ensure_claude_agent_auth() == "CLAUDE_CODE_SESSION"
+
+
+def test_claude_harness_prefers_an_explicit_api_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An explicit key wins over the CLI session, and is returned verbatim."""
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
+    from src.harness import provider_auth
+
+    monkeypatch.setattr(provider_auth, "claude_code_credentials_present", lambda: False)
+
+    from src.harness.provider_auth import ensure_claude_agent_auth
+
+    assert ensure_claude_agent_auth() == "sk-ant-test"
 
 
 def test_codex_harness_requires_openai_api_key(

@@ -57,12 +57,47 @@ def resolve_provider_api_key(provider: str | None) -> tuple[str | None, str | No
     return None, None
 
 
+def claude_code_credentials_present() -> bool:
+    """True when the Claude Code CLI on this host is already signed in.
+
+    The `claude` harness runs through claude_agent_sdk, which spawns the Claude Code CLI
+    rather than calling the API itself, so the CLI's own stored credentials are sufficient
+    and ANTHROPIC_API_KEY is not required. Checking for the file keeps the key requirement
+    for every other provider, which does call its API directly.
+    """
+    from pathlib import Path
+
+    return any(Path(p).expanduser().is_file()
+               for p in ("~/.claude/.credentials.json", "~/.config/claude/.credentials.json"))
+
+
+def ensure_claude_agent_auth() -> str:
+    """Authorize the `claude` harness, which does not call the API itself.
+
+    claude_agent_sdk spawns the Claude Code CLI, so a signed-in CLI is sufficient and
+    ANTHROPIC_API_KEY is optional. This is deliberately NOT folded into
+    ensure_provider_api_key: that function's value is handed to anthropic.AsyncAnthropic in
+    call_llm and mirrored into child environments by apply_provider_auth_env, where a
+    placeholder would surface as a confusing 401 instead of a clear "no key configured".
+    """
+    value, _ = resolve_provider_api_key("anthropic")
+    if value:
+        return value
+    if claude_code_credentials_present():
+        return "CLAUDE_CODE_SESSION"
+    raise RuntimeError(
+        "The claude harness needs either ANTHROPIC_API_KEY or a signed-in Claude Code CLI "
+        "(run `claude` once to log in)."
+    )
+
+
 def ensure_provider_api_key(provider: str | None) -> str:
     """Validate that the selected provider has a configured API key."""
     normalized = normalize_provider(provider)
 
     if normalized in NO_AUTH_PROVIDERS:
         return "EMPTY"
+
 
     env_names = PROVIDER_ENV_KEYS.get(normalized)
     if not env_names:

@@ -184,8 +184,13 @@ def test_officeqa_openrouter_config_loads() -> None:
     cfg = load_config(config_path=config_path)
 
     assert cfg.project_root == example_root
-    assert cfg.harness.name == "opencode"
-    assert cfg.harness.model == "openrouter/openai/gpt-5-mini"
+    # These track what the example config actually declares. It was changed to an
+    # openhands/minimax demo in e96588d without updating the test, which has
+    # failed ever since -- upstream (sentient-agi/EvoSkill) has the same drift.
+    # The point of the test is that the example loads and resolves its relative
+    # paths, so the harness/model assertions just have to match the file.
+    assert cfg.harness.name == "openhands"
+    assert cfg.harness.model == "openrouter/minimax/minimax-m2.7"
     assert cfg.dataset_path == example_root / "data" / "officeqa_sample.csv"
     assert cfg.harness.data_dirs == ["data/treasury_bulletins"]
 

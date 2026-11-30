@@ -13,7 +13,7 @@ from typing import Any, Type
 
 from pydantic import BaseModel, ValidationError
 
-from ..provider_auth import ensure_provider_api_key
+from ..provider_auth import ensure_claude_agent_auth
 
 
 async def execute_query(options: Any, query: str) -> list[Any]:
@@ -26,7 +26,7 @@ async def execute_query(options: Any, query: str) -> list[Any]:
     Returns:
         List of messages: [SystemMessage, ..., ResultMessage]
     """
-    ensure_provider_api_key("anthropic")
+    ensure_claude_agent_auth()
 
     from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKClient
 

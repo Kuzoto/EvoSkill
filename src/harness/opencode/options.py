@@ -184,61 +184,14 @@ def build_opencode_options(
             "Do not guess URLs — search first, then fetch what the search returned."
         )
 
-    skill_nudge = (
-        "\n\n"
-        "Before answering, use the brainstorming skill to plan your approach."
-        + web_guidance
-    )
+    # Skill coaching is opt-in (EVOSKILL_SKILL_NUDGE, default off) — see
+    # src/harness/skill_nudge.py for why. The web-search guidance is independent
+    # of skills and is appended either way.
+    from ..skill_nudge import skill_nudge_text
 
-    few_shot = (
-        "\n\n"
-        "## Using Skills\n"
-        "You have access to skills via the Skill tool. Skills provide specialized "
-        "methodologies and workflows. ALWAYS check available skills and use them "
-        "when relevant — they significantly improve accuracy.\n\n"
-        "### Example 1: Numeric / counting question\n"
-        "User: How many volcanic eruptions in the 21st century have produced a "
-        "plume height of at least 18 miles?\n"
-        "Assistant thinking: This involves finding and counting items. "
-        "Let me check for a numeric or quantitative skill.\n"
-        "Assistant action: Skill({\"skill\": \"numeric-fact-answering\", "
-        "\"args\": \"How many volcanic eruptions in the 21st century have produced a plume height of at least 18 miles?\"})\n"
-        "Result: Skill provides an enumeration/verification methodology. "
-        "The assistant systematically enumerates all candidates and cross-checks.\n\n"
-        "### Example 2: Fact verification / historical question\n"
-        "User: What Formula One car was driven in 1994 by the nephew of a racing "
-        "driver from Italy who drove a Ferrari 312T?\n"
-        "Assistant thinking: This requires verifying specific historical facts. "
-        "Let me check for a fact-verification skill.\n"
-        "Assistant action: Skill({\"skill\": \"historical_fact_verification\", "
-        "\"args\": \"What Formula One car was driven in 1994 by the nephew of a racing driver from Italy who drove a Ferrari 312T?\"})\n"
-        "Result: Skill provides a systematic fact-checking workflow. "
-        "The assistant decomposes claims and verifies each one.\n\n"
-        "### Example 3: General research question\n"
-        "User: Which non-American agency has the most followers on X?\n"
-        "Assistant thinking: This requires web research to find current data. "
-        "Let me use brainstorming to plan my approach, then search.\n"
-        "Assistant action: Skill({\"skill\": \"brainstorming\", "
-        "\"args\": \"Which non-American agency has the most followers on X?\"})\n"
-        "Result: Skill helps decompose the problem into search steps. "
-        "The assistant then executes the research plan.\n\n"
-        "### Example 4: Coding question\n"
-        "User: [programming problem]\n"
-        "Assistant thinking: This requires writing and testing code. "
-        "Let me check for a code-testing or stdin-test skill.\n"
-        "Assistant action: Skill({\"skill\": \"stdin-test-output\"})\n"
-        "Result: Skill provides a test harness workflow. "
-        "The assistant writes code, creates tests, and validates before submitting.\n\n"
-        "Key pattern: ALWAYS check available skills and invoke the most relevant one "
-        "BEFORE starting your work. Match the skill to the question type — "
-        "numeric skills for counting/quantities, fact-verification for claims, "
-        "brainstorming for research, testing skills for code.\n"
-    )
-    
     if exposes_skill_tool():
-        system_with_dirs += skill_nudge
+        system_with_dirs += skill_nudge_text() + web_guidance
     else:
-        # keep the web-search guidance, which is independent of skills
         system_with_dirs += web_guidance
 
     return {

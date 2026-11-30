@@ -225,7 +225,10 @@ def test_ensure_base_program_does_not_call_global_claude_base_factory_in_opencod
     )
 
     async def _fake_evaluate(_data):
-        return 0.0
+        # (score, eval_results) -- _evaluate gained the per-question results so
+        # the loop can report which skills the eval actually invoked. A bare
+        # float here failed with "cannot unpack non-iterable float object".
+        return 0.0, []
 
     monkeypatch.setattr(loop, "_evaluate", _fake_evaluate)
 

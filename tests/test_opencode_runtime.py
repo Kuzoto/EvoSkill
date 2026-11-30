@@ -77,7 +77,9 @@ class TestExecuteQuery:
         session_resp, chat_resp, msgs_resp = _make_server_responses()
 
         monkeypatch.setattr(executor, "_find_free_port", lambda: 5555)
-        monkeypatch.setattr(executor, "_kill_all_opencode_servers", lambda: None)
+        # *a, not (): _kill_all_opencode_servers takes the project root, so that
+        # one opencode server is killed per project rather than all of them.
+        monkeypatch.setattr(executor, "_kill_all_opencode_servers", lambda *a: None)
         monkeypatch.setattr(executor, "_push_provider_auth", lambda *a: None)
         monkeypatch.setattr("subprocess.Popen", lambda *a, **kw: (popen_calls.append(kw), SimpleNamespace(pid=99))[1])
         monkeypatch.setattr("time.sleep", lambda _: None)
@@ -138,7 +140,9 @@ class TestExecuteQuery:
             return SimpleNamespace(pid=100 + popen_count)
 
         monkeypatch.setattr(executor, "_find_free_port", lambda: 6666)
-        monkeypatch.setattr(executor, "_kill_all_opencode_servers", lambda: None)
+        # *a, not (): _kill_all_opencode_servers takes the project root, so that
+        # one opencode server is killed per project rather than all of them.
+        monkeypatch.setattr(executor, "_kill_all_opencode_servers", lambda *a: None)
         monkeypatch.setattr(executor, "_push_provider_auth", lambda *a: None)
         monkeypatch.setattr("subprocess.Popen", fake_popen)
         monkeypatch.setattr("time.sleep", lambda _: None)

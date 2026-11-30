@@ -30,12 +30,21 @@ def build_claudecode_options(
     from claude_agent_sdk import ClaudeAgentOptions
 
     root = resolve_project_root(project_root)
+
+    # Skill coaching is opt-in (EVOSKILL_SKILL_NUDGE, default off) and must be
+    # identical on both harnesses, or opencode and claude runs cannot be compared
+    # on skill-invocation rate. See src/harness/skill_nudge.py.
+    from ..skill_mode import exposes_skill_tool
+    from ..skill_nudge import skill_nudge_text
+
+    coaching = skill_nudge_text() if exposes_skill_tool() else ""
+
     system_prompt: dict[str, Any] = {
         "type": "preset",
         "preset": "claude_code",
     }
-    if system:
-        system_prompt["append"] = system
+    if system or coaching:
+        system_prompt["append"] = (system or "") + coaching
 
     kwargs: dict[str, Any] = {
         "system_prompt": system_prompt,

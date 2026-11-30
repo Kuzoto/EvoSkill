@@ -414,7 +414,12 @@ class TestOptionsUtils:
             model="anthropic/claude-sonnet-4-6",
         )
 
-        assert result["system"] == "You are helpful."
+        # The base prompt is kept verbatim, then opencode's web-search fallback
+        # is appended (its Exa-backed websearch rate-limits hard, so the agent is
+        # told how to fall back to scripts/websearch.py). Asserting equality pinned
+        # the prompt to having no appendix at all; the claude and codex cases below
+        # get no appendix and still assert equality.
+        assert result["system"].startswith("You are helpful.")
         assert result["provider_id"] == "anthropic"
         assert result["model_id"] == "claude-sonnet-4-6"
         assert "read" in result["tools"]
