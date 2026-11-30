@@ -348,6 +348,15 @@ def make_scorer(cfg: ProjectConfig):
 
         return score_officeqa_em
 
+    if cfg.scorer.type == "spreadsheetbench":
+        # SpreadsheetBench adapted to EvoSkill's text-answer contract: the agent reports the
+        # values at the task's answer range and they are compared with the official value
+        # semantics. Built by SkillFT/scripts/build_spreadsheetbench_dataset.py — see that
+        # script on why this is not the official write-a-workbook protocol.
+        from src.evaluation.spreadsheetbench_scorer import score_spreadsheetbench
+
+        return score_spreadsheetbench
+
     if cfg.scorer.type == "livecodebench":
         # ground_truth must be the JSON test-case list, i.e. point
         # [dataset].ground_truth_column at `public_test_cases` in
@@ -361,3 +370,28 @@ def make_scorer(cfg: ProjectConfig):
         return lcb_scorer
 
     return _score_multi_tolerance
+
+
+def make_diagnoser(cfg: ProjectConfig):
+    """Return a diagnosing scorer for this benchmark, or None if it has none.
+
+    A diagnoser scores a sample AND explains the result, so the evolve loop can
+    tell the skill proposer *why* a training sample failed. Only benchmarks that
+    genuinely learn something while scoring have one: livecodebench executes the
+    program and knows which test broke and what it printed, whereas a
+    string-comparison scorer has nothing to add beyond the expected/actual pair
+    the proposer is already shown.
+
+    The returned callable takes the same argument order as ``make_scorer``'s
+    ``(question, predicted, ground_truth)`` and returns a ``Diagnosis`` whose
+    ``score`` matches what ``make_scorer`` returns for the same inputs.
+    """
+    if cfg.scorer.type == "livecodebench":
+        from src.evaluation.livecodebench import diagnose_livecodebench
+
+        def lcb_diagnoser(question: str, predicted: str, ground_truth: str):
+            return diagnose_livecodebench(question, str(ground_truth), str(predicted))
+
+        return lcb_diagnoser
+
+    return None

@@ -90,10 +90,13 @@ class TestLoopConfig:
 
         assert LoopConfig().no_improvement_limit == 5
 
-    def test_default_failure_sample_count(self):
+    def test_default_categories_per_batch(self):
+        # Was test_default_failure_sample_count. `failure_sample_count` was set
+        # from config.toml's `failure_samples` and never read by anything;
+        # `categories_per_batch` is the field that value actually drives.
         from src.loop.config import LoopConfig
 
-        assert LoopConfig().failure_sample_count == 3
+        assert LoopConfig().categories_per_batch == 3
 
     def test_default_samples_per_category(self):
         from src.loop.config import LoopConfig

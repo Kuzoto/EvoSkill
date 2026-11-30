@@ -64,12 +64,13 @@ async def evaluate_agent_parallel(
 
     begin_batch()  # new subdir per eval batch (no-op unless EVOSKILL_TRACE_DIR is set)
 
+    _eval_limit = eval_timeout_seconds(agent)
     semaphore = asyncio.Semaphore(max_concurrent)
 
     async def run_one(question: str, ground_truth: str, idx: int) -> EvalResult[T]:
         async with semaphore:
             try:
-                async with asyncio.timeout(1020):  # 17-minute hard limit per eval
+                async with asyncio.timeout(_eval_limit):  # see eval_timeout_seconds()
                     # Check cache first
                     trace = None
                     sdk = get_sdk()
@@ -94,7 +95,7 @@ async def evaluate_agent_parallel(
                             cache.set(question, trace, sdk=sdk, model=model)
 
             except asyncio.TimeoutError:
-                print(f"Eval timed out (17min) for: {question[:50]}...")
+                print(f"Eval timed out ({_eval_limit}s) for: {question[:50]}...")
                 trace = None
             except Exception as e:
                 print(f"Failed on question: {question[:50]}... Error: {e}")
@@ -106,3 +107,28 @@ async def evaluate_agent_parallel(
     tasks = [run_one(q, gt, i) for i, (q, gt) in enumerate(items)]
     results = await tqdm_asyncio.gather(*tasks, desc="Evaluating")
     return results
+
+
+def eval_timeout_seconds(agent) -> int:
+    """Per-question hard limit for an evaluation rollout.
+
+    This used to be a bare ``1020`` (17 min) that ignored ``harness.timeout_seconds``.
+    When the config asked for 1800s the two limits contradicted each other: the
+    agent's own retry wrapper allowed 1800s per attempt while the evaluator
+    cancelled at 1020s, so long rollouts were scored wrong at 17 minutes and
+    never got their retry. livecodebench (job 6410) lost 37 of 180 rollouts that
+    way -- 3 of 20 on the baseline alone, which is a 15-point floor on a 20-sample
+    val split and enough to swamp any real skill effect.
+
+    The agent's timeout now governs, with slack for its retries. Set
+    EVOSKILL_EVAL_TIMEOUT to pin it explicitly (seconds).
+    """
+    import os
+
+    raw = os.environ.get("EVOSKILL_EVAL_TIMEOUT", "").strip()
+    if raw:
+        return int(raw)
+    agent_timeout = getattr(agent, "timeout_seconds", None)
+    if isinstance(agent_timeout, (int, float)) and agent_timeout > 0:
+        return max(1020, int(agent_timeout) + 120)
+    return 1020

@@ -15,10 +15,22 @@ console = Console()
 @click.command('eval')
 @click.option('--verbose', is_flag=True, default=False, help='Show per-question results.')
 @click.option('--test', is_flag=True, default=False, help='Evaluate on the held-out test set instead of validation.')
+@click.option('--train', 'use_train', is_flag=True, default=False,
+              help='Evaluate on the train pool instead of validation. For mining preference '
+                   'data (DPO/SDPO) from the split the policy is allowed to learn from, '
+                   'leaving val for progress and test for final numbers.')
 @click.option('--baseline', is_flag=True, default=False, help='Evaluate the baseline (no evolved skills).')
+@click.option('--program', 'program', type=str, default=None,
+              help='Evaluate a specific program instead of the frontier best. Accepts a '
+                   "program name ('iter-skill-3'), a full branch ('program/iter-skill-3'), "
+                   "or any git ref -- a tag ('discarded/iter-skill-23') or commit sha. Use "
+                   'this when the program you want to measure is not the highest-scoring '
+                   'one, e.g. to evaluate a 2-skill program that lost to a 1-skill program, '
+                   'or when the recorded scores were produced by a scorer you have since fixed.')
 @click.option('--config', 'config_path', type=click.Path(dir_okay=False, path_type=Path),
               default=None, help='Load a specific config TOML file.')
-def eval_cmd(verbose: bool, test: bool, baseline: bool, config_path: Path | None):
+def eval_cmd(verbose: bool, test: bool, use_train: bool, baseline: bool,
+              program: str | None, config_path: Path | None):
     """Evaluate the best skills on the validation set."""
     from src.harness import Agent, set_sdk
     from src.harness.skill_mode import get_skill_mode, set_skill_mode
@@ -38,13 +50,34 @@ def eval_cmd(verbose: bool, test: bool, baseline: bool, config_path: Path | None
         console.print("  Using fallback JSON extraction which may be less reliable.\n")
 
     try:
-        _, val_data, test_data = load_and_split(cfg)
+        train_pools, val_data, test_data = load_and_split(cfg)
     except FileNotFoundError:
         console.print(f'[red]Error:[/red] Dataset not found at {cfg.dataset_path}')
         raise SystemExit(1)
 
-    eval_data = test_data if test else val_data
-    split_name = 'test' if test else 'val'
+    if test and use_train:
+        console.print('[red]Error:[/red] pass at most one of --test and --train')
+        raise SystemExit(1)
+    if baseline and program:
+        console.print('[red]Error:[/red] pass at most one of --baseline and --program')
+        raise SystemExit(1)
+    if use_train:
+        # train_pools maps category -> [(question, answer), ...]; the train split is their
+        # union, re-widened to the (question, answer, category) rows the evaluator expects.
+        # Categories are walked in sorted order and duplicates dropped, so three repeat runs
+        # see the same questions in the same order.
+        seen: set = set()
+        eval_data = []
+        for category in sorted(train_pools):
+            for question, answer in train_pools[category]:
+                if question in seen:
+                    continue
+                seen.add(question)
+                eval_data.append((question, answer, category))
+        split_name = 'train'
+    else:
+        eval_data = test_data if test else val_data
+        split_name = 'test' if test else 'val'
 
     manager = ProgramManager(cwd=cfg.project_root)
     if baseline:
@@ -66,6 +99,35 @@ def eval_cmd(verbose: bool, test: bool, baseline: bool, config_path: Path | None
                 f"(skills present: {', '.join(present) if present else 'none'}).\n"
             )
         best = 'base (baseline)'
+    elif program:
+        # Explicit program selection. The frontier ranks by recorded score, so it
+        # cannot reach a program that is genuinely better than its number says --
+        # a 2-skill program that lost to a 1-skill one, or anything scored before
+        # a scorer bug was fixed. Accept the name with or without the branch
+        # prefix, and fall back to any git ref so discarded programs kept as tags
+        # are reachable too.
+        requested = program.strip()
+        short = requested[len('program/'):] if requested.startswith('program/') else requested
+        if short in manager.list_programs():
+            manager.switch_to(short)
+            best = short
+        else:
+            from src.registry.manager import ProgramManagerError
+            try:
+                manager.checkout_ref(requested)
+            except ProgramManagerError as exc:
+                console.print(f'[red]Error:[/red] {exc}')
+                raise SystemExit(1)
+            best = requested
+        # Name the skills on the checked-out tree. Program selection is the step
+        # where it is easiest to evaluate the wrong thing and not notice, and the
+        # skill set is the only visible difference between two programs.
+        skills_dir = Path(cfg.project_root) / '.claude' / 'skills'
+        present = sorted(p.name for p in skills_dir.iterdir()) if skills_dir.is_dir() else []
+        console.print(
+            f"\n  Program [bold]{best}[/bold] checked out "
+            f"(skills present: {', '.join(present) if present else 'none'})."
+        )
     else:
         best = manager.get_best_from_frontier()
         if best:

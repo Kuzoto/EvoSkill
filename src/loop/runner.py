@@ -62,6 +62,7 @@ from src.schemas import (
 )
 
 from .config import LoopConfig
+from .outcomes import SampleOutcome, score_sample, split_outcomes
 from .helpers import (
     build_proposer_query,
     build_skill_query,
@@ -123,6 +124,7 @@ class SelfImprovingLoop:
         scorer: Callable[[str, str, str], float] | None = None,
         on_event: Callable[[str, dict[str, Any]], None] | None = None,
         task_constraints: str = "",
+        diagnoser: Callable[[str, str, str], Any] | None = None,
     ):
         """Initialize the self-improving loop.
 
@@ -134,6 +136,12 @@ class SelfImprovingLoop:
             val_data: Validation data as list of (question, answer, category) tuples.
             scorer: Scoring function (question, predicted, ground_truth) -> float.
                     Defaults to _score_multi_tolerance for backward compatibility.
+            diagnoser: Optional scoring function that also explains itself,
+                    returning a ``Diagnosis``. Used only for training samples,
+                    so the proposer is told WHY a sample failed rather than
+                    just that it did. Benchmarks without one (anything scored
+                    by string comparison) pass None and the loop falls back to
+                    ``scorer``. See src/cli/shared.py:make_diagnoser.
         """
         self.config = config
         self.agents = agents
@@ -141,8 +149,16 @@ class SelfImprovingLoop:
         self.train_pools = train_pools
         self.val_data = val_data
         self.scorer = scorer or _score_multi_tolerance
+        self.diagnoser = diagnoser
         self.on_event = on_event
         self.task_constraints = task_constraints
+
+        # Per-skill edit cooldown: stops the loop spending iteration after
+        # iteration rewording the same skill. See src/loop/protected_skills.py.
+        from .protected_skills import EditCooldown
+
+        self._edit_cooldown = EditCooldown()
+        self._last_edit_target: str | None = None
 
         # Round-robin sampling state
         self._category_offset = 0  # Which category to start with next iteration
@@ -300,10 +316,32 @@ class SelfImprovingLoop:
 
             _log("", f"  Testing {len(test_samples)} samples from categories: {', '.join(sampled_cats)}...")
 
-            # Run all samples concurrently
-            traces = await asyncio.gather(*[
+            # Run all samples concurrently.
+            #
+            # return_exceptions is load-bearing: gather() re-raises, so a single
+            # rollout hitting harness.timeout_seconds used to abort the entire
+            # run. frames-full died that way twice (jobs 6296 and 6409), both
+            # times at iteration 6 of 8 after ~4h, on
+            # "TimeoutError: Query timed out after 1800s" out of this gather --
+            # losing every later iteration. The evaluator already tolerates this
+            # per rollout (src/evaluation/evaluate.py wraps each in wait_for and
+            # scores the timeout as wrong), so the sampling step should too.
+            raw_traces = await asyncio.gather(*[
                 self.agents.base.run(question) for question, _, _ in test_samples
-            ])
+            ], return_exceptions=True)
+
+            traces = []
+            kept_samples = []
+            for sample, t in zip(test_samples, raw_traces):
+                if isinstance(t, BaseException):
+                    _log("", f"  [WARN] Dropped sample ({type(t).__name__}: {t}): {sample[0][:50]}...")
+                    continue
+                traces.append(t)
+                kept_samples.append(sample)
+            if len(kept_samples) != len(test_samples):
+                _log("", f"  -> {len(kept_samples)}/{len(test_samples)} samples usable this iteration")
+            test_samples = kept_samples
+
             self._iter_cost += sum(t.total_cost_usd for t in traces)
 
             # Extract tool/skill usage from test sample traces
@@ -316,30 +354,45 @@ class SelfImprovingLoop:
             self._last_sample_tools = sorted(sample_tools)
             self._last_sample_skills = sample_skills
 
-            # Collect failures
-            failures: list[tuple[AgentTrace, str, str, str]] = []  # (trace, agent_answer, ground_truth, category)
+            # Score every sample, keeping passes as well as failures. The
+            # passes become the proposer's "What Already Works" section -- the
+            # only counterexamples it gets, and the only way it can tell a new
+            # capability from a regression.
+            outcomes: list[SampleOutcome] = []
             for trace, (question, answer, category) in zip(traces, test_samples):
                 agent_answer = (
                     trace.output.final_answer if trace.output and trace.output.final_answer else "[PARSE FAILED]"
                 )
-                avg_score = self.scorer(
-                    question,
-                    agent_answer.strip().lower(),
-                    answer.strip().lower(),
+                score, detail, partial = score_sample(
+                    self.scorer, self.diagnoser, question, agent_answer, answer
                 )
-                status = "[OK]" if avg_score >= 0.8 else "[FAIL]"
+                outcome = SampleOutcome(
+                    trace=trace,
+                    question=question,
+                    answer=agent_answer,
+                    ground_truth=answer,
+                    category=category,
+                    score=score,
+                    detail=detail,
+                    partial=partial,
+                )
+                outcomes.append(outcome)
+                status = "[OK]" if outcome.passed else "[FAIL]"
                 if self.on_event is None:
                     _log("", f"    {status} [{category}] {question[:40]}...")
-                self._emit("sample", question=question, category=category, score=avg_score, passed=avg_score >= 0.8)
-                if avg_score < 0.8:
-                    failures.append((trace, agent_answer, answer, category))
+                self._emit(
+                    "sample", question=question, category=category,
+                    score=score, passed=outcome.passed,
+                )
+
+            failures, successes = split_outcomes(outcomes)
 
             # Always propose if any failures exist
             if len(failures) == 0:
                 _log("", f"  -> All samples passed, no proposal needed")
                 continue
 
-            _log("", f"  -> {len(failures)} failure(s), proposing improvement...")
+            _log("", f"  -> {len(failures)} failure(s) / {len(successes)} pass(es), proposing improvement...")
 
             # Get parent's score for comparison
             parent_score = next(
@@ -348,7 +401,9 @@ class SelfImprovingLoop:
             )
 
             # Run proposer with all failures (use actual iteration number with offset)
-            mutation_result = await self._mutate_with_fallback(parent, failures, actual_iteration)
+            mutation_result = await self._mutate_with_fallback(
+                parent, failures, actual_iteration, successes=successes
+            )
 
             if mutation_result is None:
                 no_improvement_count += 1
@@ -383,6 +438,15 @@ class SelfImprovingLoop:
                     outcome = "discarded"
                     self.manager.discard(child_name)
                     no_improvement_count += 1
+
+                # Attribute the outcome to the edited skill, if this was an edit.
+                self._edit_cooldown.record(self._last_edit_target, improved=added)
+                if self._last_edit_target and not added:
+                    newly_blocked = self._edit_cooldown.blocked()
+                    if self._last_edit_target in newly_blocked:
+                        _log("", f"  [NOTE] '{self._last_edit_target}' is no longer an edit "
+                                 f"target ({self._edit_cooldown.describe(self._last_edit_target)})")
+                self._last_edit_target = None
 
                 self._emit(
                     "eval_result",
@@ -498,17 +562,20 @@ class SelfImprovingLoop:
     async def _mutate(
         self,
         parent: str,
-        failures: list[tuple[AgentTrace[AgentResponse], str, str, str]],
+        failures: list["SampleOutcome"],
         iteration: int,
         truncation_level: int = 0,
+        successes: list["SampleOutcome"] | None = None,
     ) -> tuple[str, str, str] | None:
         """Run proposer and generator to create a mutation based on multiple failures.
 
         Args:
             parent: Name of the parent program.
-            failures: List of (trace, agent_answer, ground_truth, category) tuples from failed attempts.
+            failures: The failing samples from this iteration.
             iteration: Current iteration number.
             truncation_level: Context reduction level (0=full, 1=moderate, 2=aggressive).
+            successes: The passing samples, shown to the proposer as the
+                behaviour it must not regress.
 
         Returns:
             Tuple of (child_name, proposal, justification) if created, None otherwise.
@@ -525,6 +592,8 @@ class SelfImprovingLoop:
             self.task_constraints, project_root=self._project_root,
             skills_invoked=getattr(self, "_last_sample_skills", None),
             tools_used=getattr(self, "_last_sample_tools", None),
+            successes=successes,
+            extra_protected=self._edit_cooldown.blocked(),
         )
 
         if evolution_mode == "skill_only":
@@ -540,6 +609,47 @@ class SelfImprovingLoop:
             justification = proposer_output.justification
             action_type = proposer_output.action
             target_skill = proposer_output.target_skill
+
+            # Backstop: the proposer query already marks scaffolding skills as
+            # off-limits, but a model that ignores that would otherwise spend
+            # the iteration rewording brainstorming instead of building a real
+            # skill. Coerce it to a create. See src/loop/protected_skills.py.
+            from .protected_skills import is_protected
+
+            cooling = self._edit_cooldown.blocked()
+            if action_type == "edit" and is_protected(target_skill, extra=cooling):
+                if target_skill in cooling:
+                    reason = (
+                        f"has had {self._edit_cooldown.describe(target_skill)} "
+                        "(set EVOSKILL_EDIT_COOLDOWN=0 to allow)"
+                    )
+                    note = (
+                        f"NOTE: '{target_skill}' must not be edited again. Rewrites of it "
+                        f"have been proposed and discarded repeatedly without improving the "
+                        f"score, so further rewording is not the answer. Either encode the "
+                        f"missing capability in a NEW, separately-named skill, or address a "
+                        f"different gap. The capability described below still needs to "
+                        f"land somewhere:\n\n{proposed}"
+                    )
+                else:
+                    reason = "is always-loaded scaffolding (set EVOSKILL_PROPOSER_PROTECT='' to allow)"
+                    note = (
+                        f"NOTE: this capability must land in a NEW skill. '{target_skill}' is "
+                        f"always-loaded scaffolding and must not be modified. Build a new, "
+                        f"separately-named skill that encodes the following:\n\n{proposed}"
+                    )
+                _log("", f"  [WARN] Proposer targeted '{target_skill}' which {reason} "
+                          "-> coercing to create")
+                proposed = note
+                # build_skill_query_from_skill_proposer reads the trace, not
+                # the local, so the override has to land on the model itself.
+                proposer_output.proposed_skill = proposed
+                action_type = "create"
+                target_skill = None
+
+            # Remembered so the frontier outcome below can be attributed to the
+            # edited skill; _mutate returns only (child, proposal, justification).
+            self._last_edit_target = target_skill if action_type == "edit" else None
 
             action_label = f"edit:{target_skill}" if action_type == "edit" else "create"
             _log("", f"  -> Proposal: skill ({action_label}) - {proposed[:50]}...")
@@ -634,15 +744,17 @@ and modify it to add these capabilities. Preserve all existing content that is s
     async def _mutate_with_fallback(
         self,
         parent: str,
-        failures: list[tuple[AgentTrace[AgentResponse], str, str, str]],
+        failures: list["SampleOutcome"],
         iteration: int,
+        successes: list["SampleOutcome"] | None = None,
     ) -> tuple[str, str, str] | None:
         """Try progressive truncation levels, then single-failure fallback.
 
         Args:
             parent: Name of the parent program.
-            failures: List of (trace, agent_answer, ground_truth, category) tuples.
+            failures: The failing samples from this iteration.
             iteration: Current iteration number.
+            successes: The passing samples, forwarded to the proposer query.
 
         Returns:
             Tuple of (child_name, proposal, justification) if created, None otherwise.
@@ -653,7 +765,9 @@ and modify it to add these capabilities. Preserve all existing content that is s
             if truncation_level > 0:
                 _log("", f"  -> Retrying with truncation level {truncation_level}...")
 
-            result = await self._mutate(parent, failures, iteration, truncation_level)
+            result = await self._mutate(
+                parent, failures, iteration, truncation_level, successes=successes
+            )
             if result is not None:
                 return result
 
@@ -661,7 +775,11 @@ and modify it to add these capabilities. Preserve all existing content that is s
         if self.config.proposer_single_failure_fallback and len(failures) > 1:
             _log("", f"  -> All truncation levels failed, trying single-failure fallback...")
             single_failure = self._pick_shortest_failure(failures)
-            result = await self._mutate(parent, [single_failure], iteration, truncation_level=max_level)
+            # No successes on this last-ditch attempt: it exists because the
+            # query was too large for the proposer, so adding context defeats it.
+            result = await self._mutate(
+                parent, [single_failure], iteration, truncation_level=max_level
+            )
             if result is not None:
                 return result
 
@@ -670,22 +788,22 @@ and modify it to add these capabilities. Preserve all existing content that is s
 
     def _pick_shortest_failure(
         self,
-        failures: list[tuple[AgentTrace[AgentResponse], str, str, str]],
-    ) -> tuple[AgentTrace[AgentResponse], str, str, str]:
+        failures: list["SampleOutcome"],
+    ) -> "SampleOutcome":
         """Pick the failure with the shortest trace for fallback.
 
         Args:
-            failures: List of (trace, agent_answer, ground_truth, category) tuples.
+            failures: The failing samples from this iteration.
 
         Returns:
-            The failure tuple with the shortest trace summary.
+            The failure whose rendered trace is smallest.
         """
         # Estimate trace length by summarizing with default params
         shortest = failures[0]
-        shortest_len = len(shortest[0].summarize())
+        shortest_len = len(shortest.trace.summarize())
 
         for failure in failures[1:]:
-            length = len(failure[0].summarize())
+            length = len(failure.trace.summarize())
             if length < shortest_len:
                 shortest = failure
                 shortest_len = length

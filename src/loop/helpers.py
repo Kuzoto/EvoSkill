@@ -7,32 +7,54 @@ from src.harness.opencode.skill_utils import (
     ensure_skill_frontmatter,
     normalize_project_skill_frontmatter,
 )
+from src.harness.normalize import normalize_messages
+from src.evaluation.trace_export import analyze_tools
 
 if TYPE_CHECKING:
     from src.harness import AgentTrace
+    from src.loop.outcomes import SampleOutcome
     from src.schemas import ProposerResponse, SkillProposerResponse, PromptProposerResponse
+
+# Character budgets for the non-trace parts of the proposer query. Questions and
+# answers are shown to give the failures context, not to be reproduced whole --
+# a livecodebench problem statement runs to a few thousand characters and there
+# are several failures per iteration.
+_QUESTION_CHARS = 2_000
+_SUCCESS_QUESTION_CHARS = 200
+_SUCCESS_ANSWER_CHARS = 200
+
+
+def _clip(text: str, limit: int) -> str:
+    """Truncate to ``limit`` characters, noting how much was dropped."""
+    text = str(text or "")
+    if len(text) <= limit:
+        return text
+    return f"{text[:limit]}...[+{len(text) - limit} chars]"
 
 
 def extract_tool_usage(trace: "AgentTrace") -> dict[str, Any]:
-    """Extract tool/skill usage from an AgentTrace's messages payload."""
+    """Extract tool/skill usage from an AgentTrace's messages payload.
+
+    Harness-agnostic on purpose. opencode nests one session dump
+    (``[{"messages": [{"parts": [...]}]}]``); Claude streams a flat list of SDK
+    dataclasses. Assuming the opencode shape here crashed every Claude run at
+    the first iteration with ``'SystemMessage' object has no attribute 'get'``,
+    so normalise first and then walk for tool invocations generically.
+    """
     tools_used: set[str] = set()
     skills_invoked: list[str] = []
 
     if not trace.messages:
         return {"tools_used": [], "skills_invoked": []}
 
-    payload = trace.messages[0] if trace.messages else {}
-    for msg in payload.get("messages", []):
-        for part in msg.get("parts", []):
-            if part.get("type") == "tool":
-                tool_name = part.get("tool", "")
-                if tool_name == "StructuredOutput":
-                    continue
-                tools_used.add(tool_name)
-                if tool_name == "skill":
-                    skill_name = part.get("state", {}).get("input", {}).get("name", "")
-                    if skill_name:
-                        skills_invoked.append(skill_name)
+    usage = analyze_tools(normalize_messages(trace.messages))
+    for name, count in (usage.get("tool_counts") or {}).items():
+        if name and name != "StructuredOutput":
+            tools_used.add(name)
+    for call in usage.get("skill_calls") or []:
+        skill = call.get("skill")
+        if skill:
+            skills_invoked.append(skill)
 
     return {
         "tools_used": sorted(tools_used),
@@ -40,8 +62,32 @@ def extract_tool_usage(trace: "AgentTrace") -> dict[str, Any]:
     }
 
 
+def _as_outcome(item: Any) -> "SampleOutcome":
+    """Accept a SampleOutcome or the legacy 4-tuple shape.
+
+    The loop passes SampleOutcome; the older
+    ``(trace, agent_answer, ground_truth, category)`` tuple is still accepted so
+    external callers and the existing tests keep working. A legacy tuple carries
+    no question, score or reason, which is exactly the information the proposer
+    was missing -- it degrades to the old, thinner query rather than failing.
+    """
+    from .outcomes import SampleOutcome
+
+    if isinstance(item, SampleOutcome):
+        return item
+    trace, answer, ground_truth, category = item
+    return SampleOutcome(
+        trace=trace,
+        question="",
+        answer=answer,
+        ground_truth=ground_truth,
+        category=category,
+        score=0.0,
+    )
+
+
 def build_proposer_query(
-    traces_with_answers: list[tuple["AgentTrace", str, str, str]],
+    traces_with_answers: list[Any],
     feedback_history: str,
     evolution_mode: str = "skill_only",
     truncation_level: int = 0,
@@ -49,15 +95,27 @@ def build_proposer_query(
     project_root: str | Path | None = None,
     skills_invoked: list[str] | None = None,
     tools_used: list[str] | None = None,
+    successes: list[Any] | None = None,
+    extra_protected: set[str] | None = None,
 ) -> str:
-    """Build the query for the proposer agent from multiple failure traces.
+    """Build the query for the proposer agent from this iteration's samples.
 
     Args:
-        traces_with_answers: List of (trace, agent_answer, ground_truth, category) tuples.
+        traces_with_answers: The failing samples, as ``SampleOutcome`` objects
+            (or legacy ``(trace, answer, ground_truth, category)`` tuples).
         feedback_history: Previous feedback history.
         evolution_mode: "skill_only" or "prompt_only" - affects trace truncation.
         truncation_level: Context reduction level (0=full, 1=moderate, 2=aggressive).
         task_constraints: Optional task-specific constraints to include in the query.
+        extra_protected: Skills that are temporarily not valid edit targets,
+            e.g. ones on an edit cooldown after repeated discarded rewrites.
+            Listed separately from the permanent scaffolding so the reason the
+            proposer cannot touch them is visible.
+        successes: The samples that PASSED this iteration. Previously these were
+            discarded, leaving the proposer with failures only: no way to tell
+            which behaviours already work, and so no way to avoid proposing a
+            skill that breaks them. They are summarised compactly -- the point
+            is contrast, not another full transcript to read.
 
     Returns:
         Formatted query string for the proposer.
@@ -72,9 +130,12 @@ def build_proposer_query(
         min(truncation_level, len(TRUNCATION_SETTINGS) - 1)
     ]
 
+    failures = [_as_outcome(x) for x in traces_with_answers]
+    wins = [_as_outcome(x) for x in (successes or [])]
+
     # Apply max_failures limit
-    if max_failures is not None and len(traces_with_answers) > max_failures:
-        traces_with_answers = traces_with_answers[:max_failures]
+    if max_failures is not None and len(failures) > max_failures:
+        failures = failures[:max_failures]
 
     # Apply feedback truncation
     if feedback_lines is not None:
@@ -89,15 +150,42 @@ def build_proposer_query(
         for skill_dir in skills_dir.iterdir():
             if skill_dir.is_dir() and (skill_dir / "SKILL.md").exists():
                 existing_skills.append(skill_dir.name)
-    skills_list = "\n".join([f"- {s}" for s in existing_skills]) or "None"
+
+    # Scaffolding skills (brainstorming, skill-creator) stay visible as context
+    # but are not legal edit targets -- otherwise every proposal collapses into
+    # "edit brainstorming" and the run creates no new skills at all. See
+    # src/loop/protected_skills.py.
+    from .protected_skills import protected_skills
+
+    protected = protected_skills()
+    cooling = set(extra_protected or ())
+    editable = [s for s in existing_skills if s not in protected and s not in cooling]
+    scaffolding = [s for s in existing_skills if s in protected]
+    on_cooldown = [s for s in existing_skills if s in cooling and s not in protected]
+    skills_list = "\n".join([f"- {s}" for s in editable]) or "None"
+    if scaffolding:
+        skills_list += (
+            "\n\nAlways-loaded scaffolding (the agent already has these; they are "
+            "NOT valid edit targets -- do not propose action=\"edit\" against them, "
+            "propose a new skill instead):\n"
+            + "\n".join([f"- {s}" for s in scaffolding])
+        )
+    if on_cooldown:
+        skills_list += (
+            "\n\nActive but NOT editable right now -- rewrites of these have already "
+            "been proposed and discarded repeatedly without improving the score, so "
+            "further rewording is not the answer. They remain loaded for the agent; "
+            "address a different gap, or encode the capability in a new skill:\n"
+            + "\n".join([f"- {s}" for s in on_cooldown])
+        )
 
     # Collect categories for summary
-    categories = [cat for _, _, _, cat in traces_with_answers]
+    categories = [o.category for o in failures]
     category_summary = ", ".join(sorted(set(categories)))
 
     # Build failure summaries with truncation-level-aware settings
     failure_sections = []
-    for i, (trace, agent_answer, ground_truth, category) in enumerate(traces_with_answers, 1):
+    for i, o in enumerate(failures, 1):
         # For prompt mode, use more aggressive truncation to focus on patterns
         # For skill mode, keep full trace to see tool usage (but respect truncation level)
         if evolution_mode == "prompt_only":
@@ -108,16 +196,56 @@ def build_proposer_query(
             effective_head = head_chars
             effective_tail = tail_chars
 
-        trace_summary = trace.summarize(head_chars=effective_head, tail_chars=effective_tail)
+        trace_summary = o.trace.summarize(
+            head_chars=effective_head, tail_chars=effective_tail
+        )
 
-        failure_sections.append(f"""### Failure {i} [Category: {category}]
-{trace_summary}
+        # The question was previously absent from this section AND from the
+        # trace summary, so on a code benchmark the proposer saw a program and
+        # a list of test cases but never the problem statement.
+        question_block = (
+            f"Question:\n{_clip(o.question, _QUESTION_CHARS)}\n\n" if o.question else ""
+        )
+        # "Why it failed" is the scorer's own account. Without it, a wrong edge
+        # case, a crash and an unparseable answer are indistinguishable, and the
+        # proposer fills the gap by inventing a theory about the harness.
+        why_block = f"\nWhy it failed ({o.score_line()}):\n{o.detail}\n" if o.detail else ""
 
-Agent Answer: {agent_answer}
-Ground Truth: {ground_truth}
-""")
+        failure_sections.append(f"""### Failure {i} [Category: {o.category}] [{o.score_line()}]
+{question_block}{trace_summary}
+
+Agent Answer: {o.answer}
+Ground Truth: {o.ground_truth}
+{why_block}""")
 
     failures_text = "\n".join(failure_sections)
+
+    # Successes: compact by design. These exist to constrain the proposal, not
+    # to be studied -- the proposer needs to know what already works so it does
+    # not regress it, and a full transcript each would crowd out the failures.
+    successes_section = ""
+    if wins:
+        win_lines = []
+        for o in wins:
+            q = _clip(o.question, _SUCCESS_QUESTION_CHARS) if o.question else "(question unavailable)"
+            win_lines.append(
+                f"- [{o.category}] {q}\n"
+                f"    agent answered: {_clip(o.answer, _SUCCESS_ANSWER_CHARS)}  ({o.score_line()})"
+            )
+        skills_note = ""
+        if skills_invoked:
+            skills_note = (
+                "\nSome of these may already be handled by an existing skill -- check the "
+                "skill usage above before proposing something that duplicates it."
+            )
+        successes_section = f"""
+## What Already Works ({len(wins)} sample(s) passed this iteration)
+
+These are NOT problems to fix. They are the behaviour your proposal must not
+break, and evidence of what the agent can already do unaided.{skills_note}
+
+{chr(10).join(win_lines)}
+"""
 
     constraints_section = f"\n## Task Constraints\n{task_constraints}\n" if task_constraints else ""
 
@@ -136,27 +264,45 @@ Ground Truth: {ground_truth}
 Available skills: {', '.join(existing_skills) if existing_skills else 'None'}
 Skills actually invoked during eval: {invoked_str}
 Tools used: {tools_str}
-NOTE: If a skill exists but is never invoked, the eval model does not find it useful. Consider editing the skill to be more discoverable or relevant, or ensuring the system prompt encourages skill use.
+NOTE: If an EDITABLE skill exists but is never invoked, the eval model does not find it useful -- consider editing it to be more discoverable or relevant. If the only skills being invoked are the always-loaded scaffolding, that is the signal that this run still lacks a real task skill: propose one with action="create".
 """
+
+    # Only point the proposer at the successes section when there is one to read.
+    regression_step = (
+        '3. Check the gap against "What Already Works": a proposal that would change how\n'
+        "   those passing samples are handled is a regression, not an improvement\n"
+        if wins
+        else "3. Prefer a proposal whose effect is confined to the failing pattern; a skill\n"
+             "   that changes the agent's behaviour everywhere can regress what already works\n"
+    )
+
+    n_total = len(failures) + len(wins)
+    tally = f"{len(failures)} of {n_total} sampled" if wins else f"{len(failures)} samples"
 
     return f"""## Existing Skills (check before proposing new ones)
 {skills_list}
 {skill_usage_section}{constraints_section}
 ## Previous Attempts Feedback
 {feedback_history}
-
-## Current Failures ({len(traces_with_answers)} samples across categories: {category_summary})
+{successes_section}
+## Current Failures ({tally}, across categories: {category_summary})
 
 Analyze the patterns across these failures to identify a GENERAL improvement, not a fix for any single case.
 
 {failures_text}
 
 ## Your Task
-1. Check if any EXISTING skill should have handled these failures
-2. If yes → propose EDITING that skill (action="edit", target_skill="skill-name")
-3. If no → propose a NEW skill (action="create")
-4. Reference any related DISCARDED iterations and explain how your proposal differs
-5. Identify what COMMON pattern or capability gap caused these failures across categories"""
+1. Identify what COMMON capability gap caused these failures
+2. Ground that gap in the evidence above -- the rollout transcript and, where
+   present, the scorer's "Why it failed". Do NOT theorise about how the
+   evaluator or harness works and build a skill on that theory; a previous run
+   asserted that markdown fences break the scorer, which was the opposite of
+   the truth, and the resulting skill drove the score from 40% to 0%. If the
+   evidence does not explain the failure, say so in your justification and
+   propose for the part that IS explained.
+{regression_step}4. If an EDITABLE skill above already covers that gap but failed to prevent it → propose EDITING it (action="edit", target_skill="skill-name")
+5. Otherwise → propose a NEW skill (action="create"). A gap that only the always-loaded scaffolding touches counts as uncovered.
+6. Reference any related DISCARDED iterations and explain how your proposal differs"""
 
 
 def build_skill_query(proposer_trace: "AgentTrace[ProposerResponse]") -> str:

@@ -48,7 +48,15 @@ class EvolutionConfig:
     frontier_size: int = 3
     concurrency: int = 4
     no_improvement_limit: int = 5
+    # How many CATEGORIES to draw training samples from each iteration. Named
+    # "failure_samples" for backwards compatibility, but it has never been the
+    # number of failures: it is assigned to LoopConfig.categories_per_batch.
     failure_samples: int = 3
+    # How many samples to draw from EACH of those categories. Total samples per
+    # iteration is failure_samples * samples_per_category. Was hardcoded at 2
+    # and unreachable from config.toml, which capped the proposer at 6 samples
+    # an iteration no matter how large the train pool was.
+    samples_per_category: int = 2
 
 
 @dataclass

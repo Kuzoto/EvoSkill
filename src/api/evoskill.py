@@ -105,7 +105,6 @@ class EvoSkill:
             no_improvement_limit=self._no_improvement_limit,
             concurrency=self._concurrency,
             evolution_mode=self._mode,
-            failure_sample_count=self._failure_samples,
             categories_per_batch=self._failure_samples,
             cache_enabled=self._cache_enabled,
             reset_feedback=self._reset_feedback,

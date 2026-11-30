@@ -15,6 +15,10 @@ treasury_bulletins_parsed/
 results/
 DABstep-data/
 .evoskill/
+# Local run trees: program branches, traces and reports per run. 96MB and
+# growing; `.evoskill/` already covers a run dir created in the repo root, this
+# covers the one created by `evoskill run --project .evoskill-runs/<name>`.
+.evoskill-runs/
 job-outputs/
 
 

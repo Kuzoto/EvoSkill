@@ -84,6 +84,9 @@ async def evaluate_full(
         print("All items already processed!")
         return []
 
+    from src.evaluation.evaluate import eval_timeout_seconds
+
+    _eval_limit = eval_timeout_seconds(agent)
     semaphore = asyncio.Semaphore(max_concurrent)
     lock = asyncio.Lock()
 
@@ -94,10 +97,10 @@ async def evaluate_full(
             error = None
             trace = None
             try:
-                async with asyncio.timeout(1020):  # 17-minute hard limit per eval
+                async with asyncio.timeout(_eval_limit):  # see eval_timeout_seconds()
                     trace = await agent.run(question)
             except asyncio.TimeoutError:
-                error = "TimeoutError: Eval timed out after 17 minutes"
+                error = f"TimeoutError: Eval timed out after {_eval_limit}s"
                 print(f"[TIMEOUT] Index {index}: {question[:50]}...")
             except Exception as e:
                 error = f"{type(e).__name__}: {str(e)}"

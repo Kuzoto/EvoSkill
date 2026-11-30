@@ -76,18 +76,39 @@ class AgentTrace(BaseModel, Generic[T]):
     class Config:
         arbitrary_types_allowed = True
 
+    @staticmethod
+    def _elide(text: str, head_chars: int, tail_chars: int) -> str:
+        """Keep the head and tail of ``text``, eliding the middle."""
+        if len(text) <= head_chars + tail_chars:
+            return text
+        omitted = len(text) - head_chars - tail_chars
+        return (
+            f"{text[:head_chars]}\n"
+            f"[... {omitted:,} characters elided ...]\n"
+            f"{text[-tail_chars:]}"
+        )
+
     def summarize(
         self,
         head_chars: int = 60_000,
         tail_chars: int = 60_000,
+        include_transcript: bool = True,
     ) -> str:
         """Create a text summary of this trace for passing to downstream agents.
 
         The proposer agent reads these summaries to understand what went wrong.
 
-        On success: returns full trace (the proposer needs all the details).
-        On failure (parse_error): truncates to head + tail to avoid blowing up
-        the proposer's context window with a massive failed response.
+        ``self.result`` is only the agent's FINAL message -- for the Claude
+        harness it is ``ResultMessage.result``. Summarising that alone showed
+        the proposer an answer with no evidence of how it was reached: no tool
+        calls, no commands, no stderr, no test runs. ``self.messages`` has
+        carried the real transcript all along, so it is rendered here too. See
+        src/harness/transcript.py for what that gap cost on livecodebench.
+
+        The head/tail budget applies to the transcript, which is the part that
+        can be enormous. The final result is short by construction and is kept
+        whole unless parsing failed, in which case it is the raw (possibly
+        huge) response and gets elided as before.
         """
         lines = [
             f"Model: {self.model}",
@@ -102,6 +123,23 @@ class AgentTrace(BaseModel, Generic[T]):
         if self.output:
             lines.append(f"Output: {self.output}")
 
+        if include_transcript:
+            # Never let transcript rendering break a summary: an unexpected
+            # message shape must degrade to the metadata-plus-result summary,
+            # not abort the iteration that was about to propose a skill.
+            try:
+                from .transcript import render_transcript
+
+                transcript = render_transcript(self.messages)
+            except Exception as exc:  # pragma: no cover - defensive
+                transcript = ""
+                lines.append(f"\n[transcript unavailable: {type(exc).__name__}]")
+            if transcript:
+                lines.append(
+                    "\n## Rollout Transcript (what the agent actually did)\n"
+                    + self._elide(transcript, head_chars, tail_chars)
+                )
+
         result_str = str(self.result) if self.result else ""
 
         # Only truncate on failure — successful traces are usually small enough
@@ -112,7 +150,7 @@ class AgentTrace(BaseModel, Generic[T]):
             lines.append(f"\n[... {truncated_middle:,} characters truncated ...]\n")
             lines.append(f"### End:\n{result_str[-tail_chars:]}")
         else:
-            lines.append(f"\n## Full Result\n{result_str}")
+            lines.append(f"\n## Final Response\n{result_str}")
 
         return "\n".join(lines)
 

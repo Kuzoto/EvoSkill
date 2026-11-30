@@ -27,6 +27,8 @@ import threading
 from pathlib import Path
 from typing import Any
 
+from src.harness.normalize import normalize_messages
+
 # Keys that hold a tool name, in priority order.
 _NAME_KEYS = ("tool", "toolName", "tool_name", "name", "function")
 # dict["type"] values that mark a tool invocation.
@@ -264,7 +266,11 @@ def dump_trace(
         stem = f"{index:04d}_{qhash}" if index is not None else qhash
         path = d / f"{stem}.json"
 
-        messages = getattr(trace, "messages", None) if trace is not None else None
+        # Claude streams dataclass objects; opencode/codex stream dicts. Everything
+        # below (analyze_tools, detect_api_error, json.dumps) assumes dicts.
+        messages = normalize_messages(
+            getattr(trace, "messages", None) if trace is not None else None
+        )
         record: dict[str, Any] = {
             "batch": d.name,
             "index": index,

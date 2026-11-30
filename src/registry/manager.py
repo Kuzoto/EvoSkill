@@ -104,6 +104,32 @@ class ProgramManager:
         """
         self._git_checkout(f"{self.BRANCH_PREFIX}{name}")
 
+    def checkout_ref(self, ref: str) -> None:
+        """
+        Check out an arbitrary git ref (branch, tag, or sha).
+
+        ``switch_to`` only reaches ``program/*`` branches. Programs that the loop
+        discarded survive as tags or unreachable commits, and those are exactly
+        the ones worth re-measuring when the recorded score came from a scorer
+        that has since been fixed. A tag or sha leaves the repo in detached
+        HEAD, which is fine for read-only evaluation but means the loop must not
+        be resumed from here without switching back to a program branch.
+
+        Args:
+            ref: Any ref git can resolve.
+
+        Raises:
+            ProgramManagerError: If the ref does not exist.
+        """
+        probe = self._run_git(["rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
+                              check=False)
+        if probe.returncode != 0 or not probe.stdout.strip():
+            raise ProgramManagerError(
+                f"Git cannot resolve ref {ref!r}. Known programs: "
+                f"{', '.join(self.list_programs()) or 'none'}."
+            )
+        self._git_checkout(ref)
+
     def get_current(self) -> ProgramConfig:
         """
         Get current program config from disk.

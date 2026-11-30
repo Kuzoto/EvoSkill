@@ -40,12 +40,14 @@ class LoopConfig:
     # Parent selection strategy: how to pick the next parent from the frontier
     selection_strategy: SelectionStrategy = "best"
 
-    # Multi-sample failure analysis: test this many samples before proposing
-    # Helps identify patterns rather than overfitting to single failures
-    failure_sample_count: int = 3
-
     # Category-aware sampling: number of categories to sample per batch
-    # (capped by actual number of categories and failure_sample_count)
+    # (capped by the actual number of categories).
+    #
+    # A `failure_sample_count` field used to sit here, set from the same
+    # config value as this one and never read by anything. Removed rather than
+    # left in place: config.toml's `failure_samples = 3` looked like it set the
+    # number of failures analysed, while the live knobs are this and
+    # samples_per_category.
     categories_per_batch: int = 3
 
     # Feedback configuration

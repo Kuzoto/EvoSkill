@@ -317,7 +317,7 @@ def run_cmd(continue_loop: bool, verbose: bool, quiet: bool, config_path: Path |
     from src.agent_profiles.skill_proposer.skill_proposer import (
         make_skill_proposer_options,
     )
-    from src.cli.shared import load_and_split, make_scorer
+    from src.cli.shared import load_and_split, make_scorer, make_diagnoser
     from src.loop import LoopAgents, LoopConfig, SelfImprovingLoop
     from src.registry import ProgramManager, ProgramManagerError
     from src.schemas import (
@@ -424,8 +424,8 @@ def run_cmd(continue_loop: bool, verbose: bool, quiet: bool, config_path: Path |
         no_improvement_limit=cfg.evolution.no_improvement_limit,
         concurrency=cfg.evolution.concurrency,
         evolution_mode=cfg.evolution.mode,
-        failure_sample_count=cfg.evolution.failure_samples,
         categories_per_batch=cfg.evolution.failure_samples,
+        samples_per_category=cfg.evolution.samples_per_category,
         continue_mode=continue_loop,
     )
 
@@ -436,6 +436,7 @@ def run_cmd(continue_loop: bool, verbose: bool, quiet: bool, config_path: Path |
         loop = SelfImprovingLoop(
             loop_config, agents, manager, train_pools, val_data,
             scorer=make_scorer(cfg),
+            diagnoser=make_diagnoser(cfg),
             on_event=display.on_event,
             task_constraints=cfg.task_constraints,
         )
