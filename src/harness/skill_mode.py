@@ -125,6 +125,10 @@ def cache_tag(project_root: str | Path | None = None) -> str:
     query_mode = os.environ.get("SKILLTREE_QUERY", "model").strip().lower() or "model"
     if query_mode != "model":
         h.update(f"SKILLTREE_QUERY={query_mode}".encode())
+    for knob in ("SKILLTREE_PICK_AFTER_LIST", "SKILLTREE_TRAVERSE_STEPS", "SKILLTREE_TRAVERSE_FLOOR"):
+        val = os.environ.get(knob, "").strip()
+        if val not in ("", "0"):  # unset/off: no change to the key
+            h.update(f"{knob}={val}".encode())
     listing = os.environ.get("SKILLTREE_LISTING", "plain").strip().lower() or "plain"
     if listing != "plain":  # likewise only hashed when not the default
         h.update(f"SKILLTREE_LISTING={listing}".encode())
