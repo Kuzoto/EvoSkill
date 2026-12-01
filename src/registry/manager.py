@@ -499,6 +499,24 @@ class ProgramManager:
             check=check,
         )
 
+    def discard_skill_edits(self) -> list[str]:
+        """Undo uncommitted changes under .claude/skills/ and return the paths undone.
+
+        Called after the answering agent has run on the checked-out program. A program's
+        skills are committed before it is evaluated, so any change there at that point was
+        made by an answering agent (it has write/bash tools). Left in place, the change is
+        carried to the next branch by the auto-stash in _git_checkout and committed into
+        the next program by create_program, or it conflicts and stops the loop.
+        """
+        skills = ".claude/skills"
+        status = self._run_git(["status", "--porcelain", "--", skills], check=False)
+        paths = [line[3:] for line in status.stdout.splitlines() if line.strip()]
+        if not paths:
+            return []
+        self._run_git(["checkout", "HEAD", "--", skills], check=False)
+        self._run_git(["clean", "-fdq", "--", skills], check=False)
+        return paths
+
     def _git_checkout(self, branch: str) -> None:
         """Checkout a branch, auto-stashing any uncommitted changes."""
         # Skip if already on target branch
@@ -539,6 +557,28 @@ class ProgramManager:
         # Pop stash if we stashed successfully
         if stashed:
             apply_result = self._run_git(["stash", "apply"], check=False)
+            conflicted = self._run_git(
+                ["diff", "--name-only", "--diff-filter=U"], check=False
+            ).stdout.split()
+            if apply_result.returncode != 0 and conflicted:
+                # A carried change touches a file that differs on the target branch
+                # (e.g. an answering agent edited a skill the target does not have).
+                # The target branch's version wins for those files; every other
+                # carried change (opencode.json's per-job provider entry, scratch
+                # files) stays applied. The stash is kept for inspection.
+                for path in conflicted:
+                    if self._run_git(["cat-file", "-e", f"HEAD:{path}"], check=False).returncode == 0:
+                        self._run_git(["checkout", "HEAD", "--", path], check=False)
+                    else:
+                        self._run_git(["rm", "-q", "--cached", "--", path], check=False)
+                        (self.cwd / path).unlink(missing_ok=True)
+                self._run_git(["reset", "-q"], check=False)
+                print(
+                    f"  [WARN] checkout {branch}: kept the branch's version of "
+                    f"{', '.join(conflicted)}; carried change left in `git stash list`",
+                    flush=True,
+                )
+                return
             if apply_result.returncode != 0:
                 raise ProgramManagerError(
                     "EvoSkill switched branches, but Git could not re-apply "

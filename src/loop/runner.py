@@ -312,6 +312,7 @@ class SelfImprovingLoop:
 
             traces = await asyncio.gather(*[_run_sample(question) for question, _, _ in test_samples])
             self._iter_cost += sum(t.total_cost_usd for t in traces if t is not None)
+            self._discard_agent_skill_edits(f"sampling {parent}")
 
             # Extract tool/skill usage from test sample traces
             sample_tools: set[str] = set()
@@ -489,6 +490,20 @@ class SelfImprovingLoop:
         _log("COST", f"Base eval cost: ${self._iter_cost:.4f} | Total: ${self._total_cost:.4f}")
         self._emit("baseline", score=base_score, n_skills=len(self._get_active_skills()))
 
+    def _discard_agent_skill_edits(self, phase: str) -> None:
+        """Undo skill-file edits the answering agent made, so they cannot leak into the
+        next program (see ProgramManager.discard_skill_edits)."""
+        discard = getattr(self.manager, "discard_skill_edits", None)
+        if discard is None:
+            return
+        try:
+            paths = discard()
+        except Exception as e:  # noqa: BLE001 - never stop the loop over cleanup
+            _log("", f"  [WARN] could not discard agent skill edits after {phase}: {e}")
+            return
+        if paths:
+            _log("", f"  [WARN] discarded skill edits made by the answering agent during {phase}: {', '.join(paths)}")
+
     async def _evaluate(self, data: list[tuple[str, str, str]]) -> tuple[float, list]:
         """Evaluate base agent on data.
 
@@ -503,6 +518,7 @@ class SelfImprovingLoop:
         results = await evaluate_agent_parallel(
             self.agents.base, qa_data, max_concurrent=self.config.concurrency, cache=self.cache
         )
+        self._discard_agent_skill_edits("evaluation")
 
         score = 0.0
         for result in results:
