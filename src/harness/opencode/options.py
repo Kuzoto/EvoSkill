@@ -133,11 +133,16 @@ def ensure_opencode_project_permissions(
 
     changed = False
     for raw_path in resolved_add_dirs:
-        path = str(Path(raw_path).resolve())
-        for pattern in (path, f"{path}/**"):
-            if external_directory.get(pattern) != "allow":
-                external_directory[pattern] = "allow"
-                changed = True
+        # opencode matches the path the agent uses, and the prompt gives the unresolved
+        # one (e.g. SkillTree/external/EvoSkill/data_directories, a symlink). Allowing
+        # only the resolved target left every read/glob on the prompt's path waiting on
+        # a permission prompt nobody answers, until the eval timeout. Allow both.
+        spellings = (str(Path(raw_path).absolute()), str(Path(raw_path).resolve()))
+        for path in dict.fromkeys(spellings):
+            for pattern in (path, f"{path}/**"):
+                if external_directory.get(pattern) != "allow":
+                    external_directory[pattern] = "allow"
+                    changed = True
 
     if not changed and config_path.exists():
         return

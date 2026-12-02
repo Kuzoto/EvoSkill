@@ -68,11 +68,17 @@ async def evaluate_agent_parallel(
     begin_batch()  # new subdir per eval batch (no-op unless EVOSKILL_TRACE_DIR is set)
 
     semaphore = asyncio.Semaphore(max_concurrent)
+    # Per-question limit: the agent's own attempt timeout (harness.timeout_seconds, set
+    # from TIMEOUT_SECONDS by scripts/sbatch_evoskill.sh). This was a fixed 1020 s (17 min)
+    # that overrode longer configured timeouts and cut off 26/31 OfficeQA questions on
+    # Qwen3.5-9B. A question that runs out of time is not cached, so raising this never
+    # invalidates cached answers.
+    limit = getattr(agent, "timeout_seconds", None) or 1020
 
     async def run_one(question: str, ground_truth: str, idx: int) -> EvalResult[T]:
         async with semaphore:
             try:
-                async with asyncio.timeout(1020):  # 17-minute hard limit per eval
+                async with asyncio.timeout(limit):
                     # Check cache first
                     trace = None
                     sdk = get_sdk()
@@ -96,7 +102,7 @@ async def evaluate_agent_parallel(
                             cache.set(question, trace, sdk=sdk, model=model)
 
             except asyncio.TimeoutError:
-                print(f"Eval timed out (17min) for: {question[:50]}...")
+                print(f"Eval timed out ({limit / 60:g}min) for: {question[:50]}...")
                 trace = None
             except Exception as e:
                 print(f"Failed on question: {question[:50]}... Error: {e}")
